@@ -16,7 +16,6 @@
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, copyFileSync, existsSync } from 'node:fs';
 import { join, resolve, dirname, basename, extname, relative, sep } from 'node:path';
-import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   parseSnapshot,
@@ -25,6 +24,7 @@ import {
   MODEL_VERSION,
   type RadarData,
 } from './lib/model.ts';
+import { buildDossier } from './vendor/makefun-board.ts';
 
 const MODEL_CARD_NOTE = 'radar-dmonziee-3';
 const TEXT_MAX_BYTES = 65536;
@@ -173,92 +173,6 @@ function collectDashboard(outDir: string): DashboardFile[] {
   return files;
 }
 
-function buildDossierText(files: DashboardFile[]): string {
-  const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-  const head: string[] = [];
-  head.push('## Dashboard\n');
-  head.push(`\nFiles: ${files.length} (${totalBytes} bytes)\n`);
-  for (const f of files) head.push(`- ${f.path} (${f.size} bytes)\n`);
-  head.push('\n## Source\n');
-  let text = head.join('');
-  for (const f of files) {
-    if (f.text === null) continue;
-    const lang = fenceLanguage(f.path);
-    const lines = countLines(f.text);
-    const section =
-      `\n### ${f.path}\n\n${f.size} bytes, ${lines} lines\n\n` +
-      `\`\`\`${lang}\n${f.text}${f.text.endsWith('\n') ? '' : '\n'}\`\`\`\n`;
-    text += section;
-  }
-  if (Buffer.byteLength(text, 'utf8') > TEXT_MAX_BYTES) {
-    fail(
-      `dashboard source text is ${Buffer.byteLength(text, 'utf8')} bytes, over the ${TEXT_MAX_BYTES} byte dossier cap`,
-    );
-  }
-  return text;
-}
-
-function mediaType(fileName: string): string {
-  const ext = extname(fileName).toLowerCase();
-  if (ext === '.png') return 'image/png';
-  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
-  fail(`screenshot is not a PNG or JPEG: ${fileName}`);
-}
-
-function collectScreenshots(outDir: string): { name: string; size: number; bytes: Buffer }[] {
-  const shotDir = join(outDir, 'screenshots');
-  if (!existsSync(shotDir)) fail('screenshots/ was not copied to the output directory');
-  const names = readdirSync(shotDir)
-    .filter((n) => !n.startsWith('.'))
-    .sort();
-  const shots: { name: string; size: number; bytes: Buffer }[] = [];
-  for (const name of names) {
-    const full = join(shotDir, name);
-    if (!statSync(full).isFile()) continue;
-    const bytes = readFileSync(full);
-    const isPng = bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
-    const isJpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-    if (!isPng && !isJpeg) fail(`screenshot is not a whole PNG or JPEG: ${name}`);
-    if (bytes.length > SCREENSHOT_MAX_BYTES) {
-      fail(`screenshot ${name} is ${bytes.length} bytes, over the ${SCREENSHOT_MAX_BYTES} byte cap`);
-    }
-    shots.push({ name, size: bytes.length, bytes });
-  }
-  return shots;
-}
-
-function buildDossier(outDir: string): { dashboardBytes: number; shots: { name: string; size: number }[]; dossierBytes: number } {
-  const files = collectDashboard(outDir);
-  const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-  if (totalBytes > DASHBOARD_MAX_BYTES) {
-    fail(`dashboard source is ${totalBytes} bytes, over the ${DASHBOARD_MAX_BYTES} byte cap`);
-  }
-  const text = buildDossierText(files);
-  const shots = collectScreenshots(outDir);
-  if (shots.length < 3) {
-    fail(`only ${shots.length} screenshot(s) in the output, at least 3 are required`);
-  }
-  if (shots.length > 4) {
-    fail(`${shots.length} screenshots in the output, at most 4 are allowed`);
-  }
-  const images = shots.map((s) => ({
-    base64: s.bytes.toString('base64'),
-    media_type: mediaType(s.name),
-    name: s.name,
-    sha256: createHash('sha256').update(s.bytes).digest('hex'),
-  }));
-  const dossier = { cover: 0, images, schema: 'makefun/dossier/v1', text };
-  const dossierJson = `${JSON.stringify(dossier, null, 2)}\n`;
-  if (Buffer.byteLength(dossierJson, 'utf8') > DOSSIER_MAX_BYTES) {
-    fail(`dossier.json is over the ${DOSSIER_MAX_BYTES} byte cap`);
-  }
-  writeFileSync(join(outDir, 'dossier.json'), dossierJson, 'utf8');
-  return {
-    dashboardBytes: totalBytes,
-    shots: shots.map((s) => ({ name: s.name, size: s.size })),
-    dossierBytes: Buffer.byteLength(dossierJson, 'utf8'),
-  };
-}
 
 function main(): void {
   const args = parseArgs(process.argv.slice(2));
@@ -295,7 +209,10 @@ function main(): void {
     fail(`only ${shotCopied.length} screenshot(s) in the repository, at least 3 are required`);
   }
 
-  const dossier = buildDossier(out);
+  const dossierBytes = buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES });
+  writeFileSync(join(out, 'dossier.json'), dossierBytes);
+  const dashboardBytes = dashCopied.reduce((sum, p) => sum + statSync(join(out, 'dashboard', p)).size, 0);
+  const shotSizes = shotCopied.map((name) => `${name} (${statSync(join(out, 'screenshots', name)).size} bytes)`);
 
   const model = radar.model;
   process.stdout.write(
@@ -307,9 +224,9 @@ function main(): void {
       `traded set for the fit: ${model.traded_count} protocols, ${model.dummy_categories.length} category dummies`,
       `slopes: growth ${model.slopes.growth.toFixed(4)}, age ${model.slopes.age.toFixed(4)}, breadth ${model.slopes.breadth.toFixed(4)}`,
       `global median mcap/tvl: ${model.global_multiple.toFixed(4)}`,
-      `dashboard source: ${dossier.dashboardBytes} bytes in ${dashCopied.length} files`,
-      `screenshots: ${dossier.shots.map((s) => `${s.name} (${s.size} bytes)`).join(', ')}`,
-      `dossier: ${dossier.dossierBytes} bytes`,
+      `dashboard source: ${dashboardBytes} bytes in ${dashCopied.length} files`,
+      `screenshots: ${shotSizes.join(', ')}`,
+      `dossier: ${dossierBytes.length} bytes`,
       `output: ${out}`,
     ].join('\n') + '\n',
   );
